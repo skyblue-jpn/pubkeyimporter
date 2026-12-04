@@ -3,6 +3,7 @@ use predicates::prelude::*;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 use tempfile::TempDir;
 
 fn cmd_in(home: &Path) -> Command {
@@ -13,10 +14,13 @@ fn cmd_in(home: &Path) -> Command {
     cmd.env_remove("PUBKEYIMPORTER_SSH_CONFIG");
     cmd.env_remove("PUBKEYIMPORTER_BW_BIN");
     cmd.env_remove("PUBKEYIMPORTER_ACCOUNT");
+    cmd.env_remove("PUBKEYIMPORTER_BINDINGS");
     cmd.env_remove("BITWARDENCLI_APPDATA_DIR");
     cmd.env_remove("BW_SESSION");
     cmd.env_remove("BW_SESSION_PERSONAL");
     cmd.env_remove("BW_SESSION_WORK");
+    cmd.env_remove("XDG_RUNTIME_DIR");
+    cmd.env_remove("SSH_AUTH_SOCK");
     cmd
 }
 
@@ -428,7 +432,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
     let work_dir = home.join(".config").join("Bitwarden CLI Work");
     let mock_bw = create_multi_account_mock_bw(home, &personal_dir, &work_dir);
 
-    // Register both accounts
     cmd_in(home)
         .args([
             "account",
@@ -466,7 +469,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
         .stdout(predicate::str::contains("BW_SESSION_PERSONAL"))
         .stdout(predicate::str::contains("BW_SESSION_WORK"));
 
-    // Sync ALL registered accounts in one command using per-account session env vars
     cmd_in(home)
         .env("BW_SESSION_PERSONAL", "tok-personal")
         .env("BW_SESSION_WORK", "tok-work")
@@ -486,7 +488,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
     assert!(keys_dir.join("work").join("github.pub").exists());
     assert!(keys_dir.join("work").join("corp-bastion.pub").exists());
 
-    // Unqualified `github` is ambiguous across personal and work
     cmd_in(home)
         .args(["bind", "gh-ambiguous", "--key", "github"])
         .assert()
@@ -494,7 +495,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
         .stderr(predicate::str::contains("personal/github"))
         .stderr(predicate::str::contains("work/github"));
 
-    // Qualified `work/github` and `--account personal --key github` both succeed
     cmd_in(home)
         .args([
             "bind",
@@ -529,7 +529,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
             "~/.ssh/bitwarden/personal/github.pub",
         ));
 
-    // Verify OpenSSH resolves the right per-account `.pub` key for each Host
     let ssh_config = home.join(".ssh").join("config");
     let ssh_out = std::process::Command::new("ssh")
         .env("HOME", home)
@@ -541,7 +540,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
     assert!(resolved.contains("identityfile ~/.ssh/bitwarden/work/github.pub\n"));
     assert!(resolved.contains("identitiesonly yes\n"));
 
-    // Syncing ONLY work with `--prune` must NOT delete personal keys
     cmd_in(home)
         .env("BW_SESSION_WORK", "tok-work")
         .args([
@@ -557,7 +555,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
     assert!(keys_dir.join("personal").join("github.pub").exists());
     assert!(keys_dir.join("work").join("github.pub").exists());
 
-    // List filtered by account
     cmd_in(home)
         .args(["--account", "personal", "list"])
         .assert()
@@ -565,7 +562,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
         .stdout(predicate::str::contains("personal/github"))
         .stdout(predicate::str::contains("work/github").not());
 
-    // Doctor checks BOTH registered accounts
     cmd_in(home)
         .env("BW_SESSION_PERSONAL", "tok-personal")
         .env("BW_SESSION_WORK", "tok-work")
@@ -580,7 +576,6 @@ fn test_registered_multi_account_sync_bind_prune_and_doctor() {
             "Synced public keys in manifest: 3",
         ));
 
-    // Remove account
     cmd_in(home)
         .args(["account", "remove", "work"])
         .assert()
@@ -596,7 +591,6 @@ fn test_adhoc_bitwardencli_appdata_dir_multi_account() {
     let work_dir = home.join(".config").join("Bitwarden CLI Work");
     let mock_bw = create_multi_account_mock_bw(home, &personal_dir, &work_dir);
 
-    // Official Bitwarden multi-account pattern: just set BITWARDENCLI_APPDATA_DIR directly!
     cmd_in(home)
         .env("BITWARDENCLI_APPDATA_DIR", &personal_dir)
         .env("BW_SESSION", "tok-personal")
@@ -618,7 +612,6 @@ fn test_adhoc_bitwardencli_appdata_dir_multi_account() {
         ));
 
     let keys_dir = home.join(".ssh").join("bitwarden");
-    // Both accounts' keys coexist cleanly without overwriting or pruning each other!
     assert!(
         keys_dir
             .join("alice-personal.example.com")
@@ -631,4 +624,675 @@ fn test_adhoc_bitwardencli_appdata_dir_multi_account() {
             .join("github.pub")
             .exists()
     );
+}
+
+fn generate_real_keypair(dir: &Path, name: &str) -> (String, String, String) {
+    let key_path = dir.join(name);
+    let status = std::process::Command::new("ssh-keygen")
+        .args(["-t", "ed25519", "-N", "", "-C", "wsl@test", "-f"])
+        .arg(&key_path)
+        .arg("-q")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let priv_pem = fs::read_to_string(&key_path).unwrap();
+    let pub_key = fs::read_to_string(format!("{}.pub", key_path.display())).unwrap();
+    let fp_out = std::process::Command::new("ssh-keygen")
+        .args(["-lf", &format!("{}.pub", key_path.display())])
+        .output()
+        .unwrap();
+    let fp = String::from_utf8_lossy(&fp_out.stdout)
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+
+    (priv_pem, pub_key, fp)
+}
+
+#[test]
+fn test_wsl_agent_load_and_secure_private_export_purge() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let gen_dir = home.join("gen");
+    fs::create_dir_all(&gen_dir).unwrap();
+
+    let (priv_pem, pub_key, fp) = generate_real_keypair(&gen_dir, "wsl_ed25519");
+    let item_json = serde_json::json!({
+        "id": "99999999-aaaa-bbbb-cccc-000000000009",
+        "type": 5,
+        "name": "WSL Dev Key",
+        "sshKey": {
+            "privateKey": priv_pem,
+            "publicKey": pub_key.trim(),
+            "keyFingerprint": fp
+        }
+    });
+    let list_json = serde_json::json!([item_json]);
+    let item_file = home.join("bw_item.json");
+    let list_file = home.join("bw_list.json");
+    fs::write(&item_file, serde_json::to_string(&item_json).unwrap()).unwrap();
+    fs::write(&list_file, serde_json::to_string(&list_json).unwrap()).unwrap();
+
+    // Mock bw that tracks whether `get item` was used (least privilege)
+    let mock_bw = home.join("mock-bw-wsl");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+case "${{1:-}}" in
+  status)
+    echo '{{"status":"unlocked","userEmail":"wsl@example.com"}}'
+    ;;
+  sync)
+    echo "Synced"
+    ;;
+  list)
+    cat "{list_file}"
+    ;;
+  get)
+    if [[ "${{2:-}}" == "item" && "${{3:-}}" == "99999999-aaaa-bbbb-cccc-000000000009" ]]; then
+      cat "{item_file}"
+    else
+      echo "unexpected get args: $*" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        list_file = list_file.display(),
+        item_file = item_file.display(),
+    );
+    fs::write(&mock_bw, script).unwrap();
+    fs::set_permissions(&mock_bw, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Sync public key only first
+    cmd_in(home)
+        .env("BW_SESSION", "tok-wsl")
+        .args(["--bw-bin", mock_bw.to_str().unwrap(), "sync"])
+        .assert()
+        .success();
+
+    // 2. Start isolated ssh-agent and test in-memory `agent-load`
+    let agent_sock = home.join("test-agent.sock");
+    let mut agent = std::process::Command::new("ssh-agent")
+        .args(["-D", "-a"])
+        .arg(&agent_sock)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..40 {
+        if agent_sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(agent_sock.exists(), "ssh-agent socket did not appear");
+
+    // Load key into ssh-agent memory with 120s TTL (uses `bw get item <id>`)
+    cmd_in(home)
+        .env("BW_SESSION", "tok-wsl")
+        .env("SSH_AUTH_SOCK", &agent_sock)
+        .args([
+            "--bw-bin",
+            mock_bw.to_str().unwrap(),
+            "agent-load",
+            "--key",
+            "wsl-dev-key",
+            "--lifetime",
+            "120",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("+ loaded  wsl-dev-key"))
+        .stdout(predicate::str::contains("no private key written to disk"));
+
+    // Verify ssh-add -l shows our fingerprint
+    let add_l = std::process::Command::new("ssh-add")
+        .arg("-l")
+        .env("SSH_AUTH_SOCK", &agent_sock)
+        .output()
+        .unwrap();
+    assert!(add_l.status.success());
+    assert!(String::from_utf8_lossy(&add_l.stdout).contains(&fp));
+
+    // Re-running agent-load skips already-loaded fingerprint
+    cmd_in(home)
+        .env("BW_SESSION", "tok-wsl")
+        .env("SSH_AUTH_SOCK", &agent_sock)
+        .args([
+            "--bw-bin",
+            mock_bw.to_str().unwrap(),
+            "agent-load",
+            "--key",
+            "wsl-dev-key",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("= skipped wsl-dev-key"));
+
+    let _ = agent.kill();
+    let _ = agent.wait();
+
+    // Verify no private key directory was created by sync or agent-load
+    assert!(!home.join(".ssh").join("bitwarden").join("private").exists());
+
+    // 3. Fail-safe: export-private without XDG_RUNTIME_DIR and without --persistent must refuse
+    cmd_in(home)
+        .env("BW_SESSION", "tok-wsl")
+        .args([
+            "--bw-bin",
+            mock_bw.to_str().unwrap(),
+            "export-private",
+            "--key",
+            "wsl-dev-key",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "No secure user-only `$XDG_RUNTIME_DIR`",
+        ));
+
+    // 4. With secure 0700 XDG_RUNTIME_DIR, export-private defaults to ephemeral runtime dir with 0600
+    let runtime_dir = home.join("run-user");
+    fs::create_dir_all(&runtime_dir).unwrap();
+    fs::set_permissions(&runtime_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    cmd_in(home)
+        .env("BW_SESSION", "tok-wsl")
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .args([
+            "--bw-bin",
+            mock_bw.to_str().unwrap(),
+            "export-private",
+            "--key",
+            "wsl-dev-key",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("+ exported wsl-dev-key"))
+        .stdout(predicate::str::contains("mode 0600"));
+
+    let rt_priv = runtime_dir
+        .join("pubkeyimporter")
+        .join("private")
+        .join("wsl-dev-key");
+    assert!(rt_priv.is_file());
+    assert_eq!(
+        fs::metadata(&rt_priv).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 5. Persistent export warns about unencrypted private key on disk
+    cmd_in(home)
+        .env("BW_SESSION", "tok-wsl")
+        .args([
+            "--bw-bin",
+            mock_bw.to_str().unwrap(),
+            "export-private",
+            "--key",
+            "wsl-dev-key",
+            "--persistent",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("SECURITY WARNING"));
+
+    let pers_priv = home
+        .join(".ssh")
+        .join("bitwarden")
+        .join("private")
+        .join("wsl-dev-key");
+    assert!(pers_priv.is_file());
+    assert_eq!(
+        fs::metadata(&pers_priv).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 6. Bind host directly to persistent exported private key
+    cmd_in(home)
+        .args([
+            "bind",
+            "wsl-box",
+            "--key",
+            "wsl-dev-key",
+            "--private-key",
+            "--persistent",
+            "--hostname",
+            "10.0.0.42",
+            "--user",
+            "dev",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "~/.ssh/bitwarden/private/wsl-dev-key",
+        ));
+
+    // 7. Doctor detects unencrypted persistent private key and WSL guidance (simulated via WSL_DISTRO_NAME)
+    cmd_in(home)
+        .env("BW_SESSION", "tok-wsl")
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .env("WSL_DISTRO_NAME", "Ubuntu")
+        .args(["--bw-bin", mock_bw.to_str().unwrap(), "doctor"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("WSL environment detected"))
+        .stdout(predicate::str::contains("UNENCRYPTED on disk"));
+
+    // 8. Purge-private securely wipes both runtime and persistent copies and warns about wsl-box
+    cmd_in(home)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .args(["purge-private", "--all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Securely wiped 2 private key file(s)",
+        ))
+        .stderr(predicate::str::contains(
+            "warning: SSH Host 'wsl-box' references purged private key",
+        ));
+
+    assert!(!rt_priv.exists());
+    assert!(!pers_priv.exists());
+}
+
+#[test]
+fn test_declarative_bindings_apply_prune_skip_missing_and_export() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    // 1. bindings init creates template & refuses overwrite without --force
+    cmd_in(home)
+        .args(["bindings", "init"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Created bindings template:"));
+
+    let default_bindings = home.join(".ssh").join("bitwarden").join("bindings.toml");
+    assert!(default_bindings.is_file());
+
+    cmd_in(home)
+        .args(["bindings", "init"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Pass `--force` to overwrite"));
+
+    // 2. Sync keys into two accounts (`personal` and `work`) via --input
+    let personal_json = r#"[
+        {
+            "id": "aaaa1111-1111-1111-1111-111111111111",
+            "type": 5,
+            "name": "GitHub",
+            "sshKey": {
+                "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPersonalKey alice@personal",
+                "keyFingerprint": "SHA256:personalKeyFp"
+            }
+        }
+    ]"#;
+    let work_json = r#"[
+        {
+            "id": "bbbb2222-2222-2222-2222-222222222222",
+            "type": 5,
+            "name": "GitHub",
+            "sshKey": {
+                "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWorkKey alice@work",
+                "keyFingerprint": "SHA256:workKeyFp"
+            }
+        },
+        {
+            "id": "cccc3333-3333-3333-3333-333333333333",
+            "type": 5,
+            "name": "Prod Bastion",
+            "sshKey": {
+                "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBastionKey deploy@work",
+                "keyFingerprint": "SHA256:bastionKeyFp"
+            }
+        }
+    ]"#;
+
+    cmd_in(home)
+        .args(["--account", "personal", "sync", "--input", "-"])
+        .write_stdin(personal_json)
+        .assert()
+        .success();
+
+    cmd_in(home)
+        .args(["--account", "work", "sync", "--input", "-"])
+        .write_stdin(work_json)
+        .assert()
+        .success();
+
+    // 3. Write declarative bindings.toml with [defaults], [[accounts]], and [[hosts]]
+    let personal_appdata = home.join(".config").join("bw-personal");
+    let work_appdata = home.join(".config").join("bw-work");
+    let toml_content = format!(
+        r#"version = 1
+
+[defaults]
+identity_agent = "~/.bitwarden-ssh-agent.sock"
+
+[defaults.options]
+ServerAliveInterval = "60"
+
+[[accounts]]
+name = "personal"
+appdata_dir = "{personal}"
+
+[[accounts]]
+name = "work"
+appdata_dir = "{work}"
+
+[[hosts]]
+host = "github-personal"
+hostname = "github.com"
+user = "git"
+account = "personal"
+key = "github"
+
+[[hosts]]
+host = "prod-bastion"
+hostname = "203.0.113.50"
+user = "deploy"
+port = 2222
+key = "work/prod-bastion"
+
+[hosts.options]
+ForwardAgent = "yes"
+"#,
+        personal = personal_appdata.display(),
+        work = work_appdata.display()
+    );
+    fs::write(&default_bindings, &toml_content).unwrap();
+
+    // 4. Dry-run previews without creating managed config
+    let managed_config = home.join(".ssh").join("bitwarden").join("config");
+    cmd_in(home)
+        .args(["apply", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[dry-run] + account   personal"))
+        .stdout(predicate::str::contains(
+            "[dry-run] + bound     github-personal -> ~/.ssh/bitwarden/personal/github.pub",
+        ))
+        .stdout(predicate::str::contains(
+            "[dry-run] + bound     prod-bastion -> ~/.ssh/bitwarden/work/prod-bastion.pub",
+        ));
+    assert!(!managed_config.exists());
+
+    // 5. Real apply
+    cmd_in(home)
+        .args(["apply"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "2 added, 0 updated, 0 unchanged, 0 pruned",
+        ))
+        .stdout(predicate::str::contains(
+            "Added `Include ~/.ssh/bitwarden/config`",
+        ));
+
+    // Verify accounts were registered
+    cmd_in(home)
+        .args(["account", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("personal"))
+        .stdout(predicate::str::contains("work"));
+
+    // Verify OpenSSH resolution merges [defaults] + per-host options
+    let ssh_config = home.join(".ssh").join("config");
+    let ssh_out = std::process::Command::new("ssh")
+        .env("HOME", home)
+        .args(["-F", ssh_config.to_str().unwrap(), "-G", "prod-bastion"])
+        .output()
+        .unwrap();
+    assert!(ssh_out.status.success());
+    let resolved = String::from_utf8_lossy(&ssh_out.stdout);
+    assert!(resolved.contains("hostname 203.0.113.50\n"));
+    assert!(resolved.contains("user deploy\n"));
+    assert!(resolved.contains("port 2222\n"));
+    assert!(resolved.contains("identitiesonly yes\n"));
+    assert!(resolved.contains("identityfile ~/.ssh/bitwarden/work/prod-bastion.pub\n"));
+    assert!(
+        resolved
+            .lines()
+            .any(|l| l.starts_with("identityagent ") && l.ends_with(".bitwarden-ssh-agent.sock")),
+        "ssh -G output:\n{resolved}"
+    );
+    assert!(resolved.contains("serveraliveinterval 60\n"));
+    assert!(resolved.contains("forwardagent yes\n"));
+
+    // 6. Re-running apply is idempotent
+    cmd_in(home)
+        .args(["apply"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "0 added, 0 updated, 2 unchanged, 0 pruned",
+        ));
+
+    // 7. Manual extra bind is pruned by `apply --prune`
+    cmd_in(home)
+        .args([
+            "bind",
+            "temp-host",
+            "--key",
+            "work/github",
+            "--hostname",
+            "github.com",
+        ])
+        .assert()
+        .success();
+
+    cmd_in(home)
+        .args(["apply", "--prune"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("- pruned    temp-host"))
+        .stdout(predicate::str::contains(
+            "0 added, 0 updated, 2 unchanged, 1 pruned",
+        ));
+
+    // 8. Missing key fails by default, succeeds with --skip-missing
+    let with_missing =
+        format!("{toml_content}\n[[hosts]]\nhost = \"missing-host\"\nkey = \"does-not-exist\"\n");
+    let missing_file = home.join("with_missing.toml");
+    fs::write(&missing_file, with_missing).unwrap();
+
+    cmd_in(home)
+        .args(["apply", "--file", missing_file.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Failed to resolve key"));
+
+    cmd_in(home)
+        .args([
+            "apply",
+            "--file",
+            missing_file.to_str().unwrap(),
+            "--skip-missing",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: skipping Host 'missing-host'",
+        ))
+        .stdout(predicate::str::contains("1 skipped"));
+
+    // 9. bindings export produces a valid snapshot that can be re-applied cleanly
+    let exported_path = home.join("exported.toml");
+    cmd_in(home)
+        .args([
+            "bindings",
+            "export",
+            "--output",
+            exported_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Exported 2 account(s) and 2 host(s)",
+        ));
+
+    let exported_toml = fs::read_to_string(&exported_path).unwrap();
+    assert!(exported_toml.contains("host = \"github-personal\""));
+    assert!(exported_toml.contains("key = \"personal/github\""));
+    assert!(exported_toml.contains("host = \"prod-bastion\""));
+    assert!(exported_toml.contains("key = \"work/prod-bastion\""));
+
+    cmd_in(home)
+        .args([
+            "bindings",
+            "apply",
+            "--file",
+            exported_path.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "0 added, 0 updated, 2 unchanged, 0 pruned",
+        ));
+}
+
+#[test]
+fn test_sync_auto_bind_pubkey_check_host_and_completions() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let gen_dir = home.join("gen");
+    fs::create_dir_all(&gen_dir).unwrap();
+
+    let (priv_pem, pub_key, fp) = generate_real_keypair(&gen_dir, "auto_ed25519");
+    let bw_json = serde_json::json!([
+        {
+            "id": "55555555-aaaa-bbbb-cccc-000000000005",
+            "type": 5,
+            "name": "Auto GitHub Key",
+            "sshKey": {
+                "privateKey": priv_pem,
+                "publicKey": pub_key.trim(),
+                "keyFingerprint": fp
+            },
+            "fields": [
+                { "name": "ssh_host", "value": "gh-auto, gist-auto" },
+                { "name": "ssh_hostname", "value": "github.com" },
+                { "name": "ssh_user", "value": "git" },
+                { "name": "ssh_port", "value": "22" }
+            ]
+        }
+    ]);
+    let json_path = home.join("bw_auto.json");
+    fs::write(&json_path, serde_json::to_string(&bw_json).unwrap()).unwrap();
+
+    // 1. sync --auto-bind creates `.pub` and automatically binds both hosts from custom fields
+    cmd_in(home)
+        .args([
+            "sync",
+            "--input",
+            json_path.to_str().unwrap(),
+            "--auto-bind",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("+ created   auto-github-key.pub"))
+        .stdout(predicate::str::contains("+ auto-bind gh-auto ->"))
+        .stdout(predicate::str::contains("+ auto-bind gist-auto ->"))
+        .stdout(predicate::str::contains(
+            "Auto-bind complete: 2 added, 0 updated, 0 unchanged",
+        ));
+
+    // 2. pubkey prints exact public key content and --path prints file path
+    cmd_in(home)
+        .args(["pubkey", "auto-github-key"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(pub_key.trim()));
+
+    let expected_pub_path = home
+        .join(".ssh")
+        .join("bitwarden")
+        .join("auto-github-key.pub");
+    cmd_in(home)
+        .args(["pubkey", "--path", "auto-github-key"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            expected_pub_path.to_str().unwrap(),
+        ));
+
+    // 3. check-host against isolated ssh-agent before and after agent-load
+    let agent_sock = home.join("check-agent.sock");
+    let mut agent = std::process::Command::new("ssh-agent")
+        .args(["-D", "-a"])
+        .arg(&agent_sock)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..40 {
+        if agent_sock.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(agent_sock.exists());
+
+    // Before loading private key: warns that .pub is not loaded in ssh-agent
+    cmd_in(home)
+        .env("SSH_AUTH_SOCK", &agent_sock)
+        .args(["check-host", "gh-auto"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("IdentitiesOnly: yes [OK]"))
+        .stdout(predicate::str::contains("NOT loaded in ssh-agent"))
+        .stdout(predicate::str::contains("Verdict: [WARN]"));
+
+    // Load key into ssh-agent in memory via --input
+    cmd_in(home)
+        .env("SSH_AUTH_SOCK", &agent_sock)
+        .args([
+            "agent-load",
+            "--input",
+            json_path.to_str().unwrap(),
+            "--key",
+            "auto-github-key",
+            "--lifetime",
+            "120",
+        ])
+        .assert()
+        .success();
+
+    // After loading: check-host reports [OK: loaded in ssh-agent] and Verdict: [OK]
+    cmd_in(home)
+        .env("SSH_AUTH_SOCK", &agent_sock)
+        .args(["check-host", "gh-auto"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(&fp))
+        .stdout(predicate::str::contains("[OK: loaded in ssh-agent]"))
+        .stdout(predicate::str::contains("Verdict: [OK]"));
+
+    let _ = agent.kill();
+    let _ = agent.wait();
+
+    // 4. completions generates valid scripts
+    cmd_in(home)
+        .args(["completions", "bash"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("pubkeyimporter"))
+        .stdout(predicate::str::contains("check-host"));
+
+    cmd_in(home)
+        .args(["completions", "zsh"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("#compdef pubkeyimporter"));
 }

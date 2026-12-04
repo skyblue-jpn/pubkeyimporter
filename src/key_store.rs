@@ -141,6 +141,7 @@ pub fn sanitize_slug(name: &str, id: &str) -> String {
         || cleaned.eq_ignore_ascii_case("config")
         || cleaned.eq_ignore_ascii_case("manifest")
         || cleaned.eq_ignore_ascii_case("accounts")
+        || cleaned.eq_ignore_ascii_case("private")
     {
         format!("key-{}", short_id(id))
     } else {
@@ -332,14 +333,13 @@ pub fn sync_keys(
     Ok(report)
 }
 
-/// Resolve a user-supplied key selector against the local manifest and `keys_dir`.
-/// Supports qualified `<account>/<slug>` selectors as well as optional `account_filter`.
-pub fn resolve_key_selector(
-    keys_dir: &Path,
-    manifest: &Manifest,
+/// Resolve a user-supplied key selector against the local manifest only (without requiring
+/// the `.pub` file to exist on disk).
+pub fn resolve_manifest_key<'a>(
+    manifest: &'a Manifest,
     selector: &str,
     account_filter: Option<&str>,
-) -> Result<ResolvedKey> {
+) -> Result<Option<&'a SyncedKey>> {
     let sel = selector.trim();
     if sel.is_empty() {
         bail!("Key selector cannot be empty");
@@ -357,20 +357,12 @@ pub fn resolve_key_selector(
         None => manifest.keys.iter().collect(),
     };
 
-    let to_resolved = |k: &SyncedKey| ResolvedKey {
-        account: k.account.clone(),
-        path: keys_dir.join(&k.filename),
-        qualified_slug: k.qualified_slug(),
-        name: k.name.clone(),
-        fingerprint: k.fingerprint.clone(),
-    };
-
-    // 1. Exact qualified slug (`<account>/<slug>`) or exact relative filename (`<account>/<slug>.pub` or `<slug>.pub`)
-    if let Some(k) = candidates
+    // 1. Exact qualified slug (`<account>/<slug>`) or exact relative filename
+    if let Some(&k) = candidates
         .iter()
         .find(|k| k.qualified_slug() == sel || k.filename == sel)
     {
-        return ensure_exists(to_resolved(k));
+        return Ok(Some(k));
     }
 
     // 2. Exact unqualified slug or `<slug>.pub`
@@ -380,7 +372,7 @@ pub fn resolve_key_selector(
         .filter(|k| k.slug == sel || format!("{}.pub", k.slug) == sel)
         .collect();
     if slug_matches.len() == 1 {
-        return ensure_exists(to_resolved(slug_matches[0]));
+        return Ok(Some(slug_matches[0]));
     } else if slug_matches.len() > 1 {
         return Err(ambiguous_error(sel, &slug_matches));
     }
@@ -392,7 +384,7 @@ pub fn resolve_key_selector(
         .filter(|k| k.name == sel)
         .collect();
     if exact_name.len() == 1 {
-        return ensure_exists(to_resolved(exact_name[0]));
+        return Ok(Some(exact_name[0]));
     } else if exact_name.len() > 1 {
         return Err(ambiguous_error(sel, &exact_name));
     }
@@ -409,7 +401,7 @@ pub fn resolve_key_selector(
         })
         .collect();
     if ci_matches.len() == 1 {
-        return ensure_exists(to_resolved(ci_matches[0]));
+        return Ok(Some(ci_matches[0]));
     } else if ci_matches.len() > 1 {
         return Err(ambiguous_error(sel, &ci_matches));
     }
@@ -421,7 +413,7 @@ pub fn resolve_key_selector(
         .filter(|k| k.id.eq_ignore_ascii_case(sel))
         .collect();
     if exact_id.len() == 1 {
-        return ensure_exists(to_resolved(exact_id[0]));
+        return Ok(Some(exact_id[0]));
     } else if exact_id.len() > 1 {
         return Err(ambiguous_error(sel, &exact_id));
     }
@@ -433,7 +425,7 @@ pub fn resolve_key_selector(
             .filter(|k| k.id.to_lowercase().starts_with(&lower))
             .collect();
         if id_prefix.len() == 1 {
-            return ensure_exists(to_resolved(id_prefix[0]));
+            return Ok(Some(id_prefix[0]));
         } else if id_prefix.len() > 1 {
             return Err(ambiguous_error(sel, &id_prefix));
         }
@@ -451,13 +443,39 @@ pub fn resolve_key_selector(
             })
             .collect();
         if fp_matches.len() == 1 {
-            return ensure_exists(to_resolved(fp_matches[0]));
+            return Ok(Some(fp_matches[0]));
         } else if fp_matches.len() > 1 {
             return Err(ambiguous_error(sel, &fp_matches));
         }
     }
 
-    // 6. Direct `.pub` file inside keys_dir (or account subdir if account_filter is set)
+    Ok(None)
+}
+
+/// Resolve a user-supplied key selector against the local manifest and `keys_dir`.
+/// Supports qualified `<account>/<slug>` selectors as well as optional `account_filter`.
+pub fn resolve_key_selector(
+    keys_dir: &Path,
+    manifest: &Manifest,
+    selector: &str,
+    account_filter: Option<&str>,
+) -> Result<ResolvedKey> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        bail!("Key selector cannot be empty");
+    }
+
+    if let Some(k) = resolve_manifest_key(manifest, sel, account_filter)? {
+        return ensure_exists(ResolvedKey {
+            account: k.account.clone(),
+            path: keys_dir.join(&k.filename),
+            qualified_slug: k.qualified_slug(),
+            name: k.name.clone(),
+            fingerprint: k.fingerprint.clone(),
+        });
+    }
+
+    // Fallback: direct `.pub` file inside keys_dir (or account subdir if account_filter is set)
     let base_dir = match account_filter {
         Some(acc) if acc != DEFAULT_ACCOUNT => keys_dir.join(acc.trim().to_lowercase()),
         _ => keys_dir.to_path_buf(),
@@ -555,6 +573,7 @@ mod tests {
             revision_date: None,
             folder_id: None,
             organization_id: None,
+            ssh_hints: None,
         }
     }
 
@@ -567,6 +586,7 @@ mod tests {
             "本番-サーバー-web01"
         );
         assert_eq!(sanitize_slug("config", "abcd1234-9999"), "key-abcd1234");
+        assert_eq!(sanitize_slug("private", "abcd1234-9999"), "key-abcd1234");
         assert_eq!(sanitize_slug("///", "abcd1234-9999"), "key-abcd1234");
     }
 
@@ -673,6 +693,10 @@ mod tests {
         let resolved = resolve_key_selector(&keys_dir, &manifest, "work/github", None).unwrap();
         assert_eq!(resolved.account, "work");
         assert_eq!(resolved.path, keys_dir.join("work").join("github.pub"));
+        let mk = resolve_manifest_key(&manifest, "work/github", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mk.id, "22222222-bbbb");
         let resolved2 =
             resolve_key_selector(&keys_dir, &manifest, "github", Some("personal")).unwrap();
         assert_eq!(resolved2.account, "personal");

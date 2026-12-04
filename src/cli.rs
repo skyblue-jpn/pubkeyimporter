@@ -1,4 +1,5 @@
 use clap::{Args, Parser, Subcommand};
+use clap_complete::Shell;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -9,10 +10,12 @@ use std::path::PathBuf;
     long_about = "Extract SSH public keys from Bitwarden CLI (`bw`) to local `.pub` files and manage \
                   SSH `Host` entries with `IdentityFile` + `IdentitiesOnly yes` so OpenSSH only offers \
                   the intended key to Bitwarden's SSH agent (preventing 'Too many authentication failures'). \
-                  Supports multiple Bitwarden CLI accounts via `BITWARDENCLI_APPDATA_DIR` and `account` profiles."
+                  Supports declarative batch bindings (`bindings.toml` / `apply`), Bitwarden custom field \
+                  auto-binding (`sync --auto-bind`), multi-account logins (`BITWARDENCLI_APPDATA_DIR`), \
+                  and secure in-memory `ssh-agent` loading / opt-in private key export for WSL or headless environments."
 )]
 pub struct Cli {
-    /// Directory to store synced `.pub` files, manifest.json, and accounts.json [default: ~/.ssh/bitwarden]
+    /// Directory to store synced `.pub` files, manifest.json, accounts.json, and bindings.toml [default: ~/.ssh/bitwarden]
     #[arg(long, global = true, env = "PUBKEYIMPORTER_KEYS_DIR")]
     pub keys_dir: Option<PathBuf>,
 
@@ -37,7 +40,7 @@ pub struct Cli {
     #[arg(long, global = true, env = "BITWARDENCLI_APPDATA_DIR")]
     pub bw_appdata_dir: Option<PathBuf>,
 
-    /// Target Bitwarden account profile name (for multi-account sync/list/bind/doctor)
+    /// Target Bitwarden account profile name (for multi-account operations)
     #[arg(long, global = true, env = "PUBKEYIMPORTER_ACCOUNT")]
     pub account: Option<String>,
 
@@ -59,8 +62,17 @@ pub enum Command {
     /// List locally synced SSH public keys and their bound hosts
     List(ListArgs),
 
+    /// Print a synced SSH public key (or its file path) to stdout
+    Pubkey(PubkeyArgs),
+
     /// Bind a synced SSH public key to a Host in the managed SSH config
     Bind(BindArgs),
+
+    /// Apply declarative batch Host bindings (and optional accounts) from a TOML file (`bindings.toml`)
+    Apply(ApplyArgs),
+
+    /// Manage declarative `bindings.toml` files (init, export from current config, apply)
+    Bindings(BindingsArgs),
 
     /// Remove a Host binding from the managed SSH config
     Unbind(UnbindArgs),
@@ -68,7 +80,22 @@ pub enum Command {
     /// List Host bindings in the managed SSH config
     Hosts(HostsArgs),
 
-    /// Check Bitwarden CLI, SSH agent socket, SSH config Include, permissions, and key references
+    /// Inspect how OpenSSH resolves a Host (`ssh -G`) and verify key availability in `ssh-agent`
+    CheckHost(CheckHostArgs),
+
+    /// Load SSH private keys directly from Bitwarden into local `ssh-agent` memory (no disk write; recommended for WSL/headless)
+    AgentLoad(AgentLoadArgs),
+
+    /// Explicitly export SSH private keys with strict `0600` permissions (defaults to RAM-backed tmpfs; opt-in only)
+    ExportPrivate(ExportPrivateArgs),
+
+    /// Securely wipe (zero-overwrite) and delete exported private key files
+    PurgePrivate(PurgePrivateArgs),
+
+    /// Generate shell completion scripts (`bash`, `zsh`, `fish`, `elvish`, `powershell`)
+    Completions(CompletionsArgs),
+
+    /// Check Bitwarden CLI, SSH agent socket, WSL guidance, SSH config Include, permissions, and key references
     Doctor,
 }
 
@@ -170,6 +197,11 @@ pub struct SyncArgs {
     #[arg(long)]
     pub prune: bool,
 
+    /// Automatically bind SSH Hosts declared via Bitwarden custom fields
+    /// (`ssh_host`, `ssh_hostname`, `ssh_user`, `ssh_port`, `ssh_identity_agent`)
+    #[arg(long)]
+    pub auto_bind: bool,
+
     /// Preview changes without writing or deleting files
     #[arg(long)]
     pub dry_run: bool,
@@ -183,6 +215,16 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct PubkeyArgs {
+    /// Synced key selector (`<account>/<slug>`, slug, filename, Bitwarden item name, ID prefix, or fingerprint prefix)
+    pub key: String,
+
+    /// Print the `.pub` file path instead of the public key content (useful for `ssh-copy-id -i`)
+    #[arg(long)]
+    pub path: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct BindArgs {
     /// SSH Host alias or pattern (e.g. `github.com`, `prod-web`)
     pub host: String,
@@ -191,6 +233,15 @@ pub struct BindArgs {
     /// Omit to select interactively.
     #[arg(short, long)]
     pub key: Option<String>,
+
+    /// Point `IdentityFile` to an exported local private key file instead of `.pub`
+    /// (only needed when no SSH agent is used)
+    #[arg(long)]
+    pub private_key: bool,
+
+    /// With `--private-key`, look up the key in the persistent `<keys-dir>/private` directory instead of tmpfs
+    #[arg(long, requires = "private_key")]
+    pub persistent: bool,
 
     /// SSH HostName (actual domain or IP address)
     #[arg(short = 'H', long)]
@@ -222,6 +273,69 @@ pub struct BindArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Path to declarative bindings TOML file [default: <keys-dir>/bindings.toml]
+    #[arg(short, long, env = "PUBKEYIMPORTER_BINDINGS")]
+    pub file: Option<PathBuf>,
+
+    /// Remove managed SSH Host entries not present in the TOML file
+    #[arg(long)]
+    pub prune: bool,
+
+    /// Warn and skip host entries whose key is not synced yet instead of aborting
+    #[arg(long)]
+    pub skip_missing: bool,
+
+    /// Preview changes without modifying accounts.json or SSH config files
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Do not modify ~/.ssh/config to add `Include`
+    #[arg(long)]
+    pub no_include: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BindingsArgs {
+    #[command(subcommand)]
+    pub action: BindingsAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BindingsAction {
+    /// Generate a starter `bindings.toml` template
+    Init(BindingsInitArgs),
+
+    /// Export current accounts and managed SSH hosts into a `bindings.toml` snapshot
+    Export(BindingsExportArgs),
+
+    /// Apply a `bindings.toml` file (same as `pubkeyimporter apply`)
+    Apply(ApplyArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BindingsInitArgs {
+    /// Output path for the template [default: <keys-dir>/bindings.toml]
+    #[arg(short = 'o', long)]
+    pub file: Option<PathBuf>,
+
+    /// Overwrite if the file already exists
+    #[arg(short, long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BindingsExportArgs {
+    /// Write exported TOML to this file instead of stdout
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// Overwrite `--output` if it already exists
+    #[arg(short, long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct UnbindArgs {
     /// SSH Host alias or pattern to remove
     pub host: String,
@@ -232,4 +346,177 @@ pub struct HostsArgs {
     /// Output host bindings as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckHostArgs {
+    /// SSH Host alias or hostname to verify with `ssh -G`
+    pub host: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentLoadArgs {
+    /// Key selector(s) to load (repeatable: `<account>/<slug>`, slug, name, ID prefix, or fingerprint prefix)
+    #[arg(short, long = "key")]
+    pub keys: Vec<String>,
+
+    /// Load all SSH keys from the target Bitwarden account(s)
+    #[arg(long)]
+    pub all: bool,
+
+    /// Key lifetime in seconds inside `ssh-agent` (`0` for no expiration)
+    #[arg(short = 't', long, default_value_t = 3600)]
+    pub lifetime: u64,
+
+    /// Require confirmation before each use (`ssh-add -c`)
+    #[arg(short = 'c', long)]
+    pub confirm: bool,
+
+    /// Reload keys even if their fingerprint is already present in `ssh-agent`
+    #[arg(short, long)]
+    pub force: bool,
+
+    /// Bitwarden session key (single-account only)
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Interactively unlock locked Bitwarden vault(s) via `bw unlock --raw`
+    #[arg(long)]
+    pub unlock: bool,
+
+    /// Target all registered accounts in accounts.json
+    #[arg(long)]
+    pub all_accounts: bool,
+
+    /// Skip running `bw sync` before fetching keys
+    #[arg(long)]
+    pub no_remote_sync: bool,
+
+    /// Filter Bitwarden items by folder ID (when using `--all`)
+    #[arg(long)]
+    pub folder_id: Option<String>,
+
+    /// Filter Bitwarden items by collection ID (when using `--all`)
+    #[arg(long)]
+    pub collection_id: Option<String>,
+
+    /// Filter Bitwarden items by organization ID (when using `--all`)
+    #[arg(long)]
+    pub organization_id: Option<String>,
+
+    /// Filter Bitwarden items by search query (when using `--all`)
+    #[arg(long)]
+    pub search: Option<String>,
+
+    /// Read Bitwarden items JSON from a file path (or `-` for stdin) instead of calling `bw`
+    #[arg(long)]
+    pub input: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ExportPrivateArgs {
+    /// Key selector(s) to export (repeatable: `<account>/<slug>`, slug, name, ID prefix, or fingerprint prefix)
+    #[arg(short, long = "key")]
+    pub keys: Vec<String>,
+
+    /// Export all SSH keys from the target Bitwarden account(s)
+    #[arg(long)]
+    pub all: bool,
+
+    /// Export to persistent storage (`<keys-dir>/private`) instead of RAM-backed `$XDG_RUNTIME_DIR` tmpfs
+    #[arg(long, conflicts_with = "output_dir")]
+    pub persistent: bool,
+
+    /// Explicit directory to export private keys into (created with `0700` permissions)
+    #[arg(long)]
+    pub output_dir: Option<PathBuf>,
+
+    /// Interactively encrypt each exported private key with a passphrase via `ssh-keygen -p`
+    #[arg(long)]
+    pub encrypt: bool,
+
+    /// Overwrite existing exported private key files
+    #[arg(short, long)]
+    pub force: bool,
+
+    /// Bitwarden session key (single-account only)
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Interactively unlock locked Bitwarden vault(s) via `bw unlock --raw`
+    #[arg(long)]
+    pub unlock: bool,
+
+    /// Target all registered accounts in accounts.json
+    #[arg(long)]
+    pub all_accounts: bool,
+
+    /// Skip running `bw sync` before fetching keys
+    #[arg(long)]
+    pub no_remote_sync: bool,
+
+    /// Filter Bitwarden items by folder ID (when using `--all`)
+    #[arg(long)]
+    pub folder_id: Option<String>,
+
+    /// Filter Bitwarden items by collection ID (when using `--all`)
+    #[arg(long)]
+    pub collection_id: Option<String>,
+
+    /// Filter Bitwarden items by organization ID (when using `--all`)
+    #[arg(long)]
+    pub organization_id: Option<String>,
+
+    /// Filter Bitwarden items by search query (when using `--all`)
+    #[arg(long)]
+    pub search: Option<String>,
+
+    /// Read Bitwarden items JSON from a file path (or `-` for stdin) instead of calling `bw`
+    #[arg(long)]
+    pub input: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct PurgePrivateArgs {
+    /// Specific key selector(s) to purge (repeatable)
+    #[arg(short, long = "key")]
+    pub keys: Vec<String>,
+
+    /// Purge all exported private keys in the selected directory(ies)
+    #[arg(long)]
+    pub all: bool,
+
+    /// Target only persistent `<keys-dir>/private`
+    #[arg(long, conflicts_with = "dir")]
+    pub persistent: bool,
+
+    /// Target only ephemeral `$XDG_RUNTIME_DIR/pubkeyimporter/private`
+    #[arg(long, conflicts_with = "dir")]
+    pub runtime: bool,
+
+    /// Target a custom export directory
+    #[arg(long)]
+    pub dir: Option<PathBuf>,
+
+    /// Preview which files would be securely wiped without deleting them
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Target shell (`bash`, `zsh`, `fish`, `elvish`, `powershell`)
+    #[arg(value_enum)]
+    pub shell: Shell,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn test_cli_debug_assert() {
+        Cli::command().debug_assert();
+    }
 }

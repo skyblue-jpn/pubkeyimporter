@@ -3,7 +3,8 @@ use crate::accounts::{
 };
 use crate::bitwarden::BwClient;
 use crate::key_store::Manifest;
-use crate::paths::{AppPaths, compact_tilde, get_permissions_mode};
+use crate::paths::{AppPaths, compact_tilde, get_permissions_mode, is_wsl};
+use crate::secret::{is_key_file_encrypted, scan_private_key_files};
 use crate::ssh_config::{
     IncludeState, ManagedSshConfig, check_ssh_config_include, detect_bitwarden_agent_sockets,
 };
@@ -98,12 +99,14 @@ pub fn run(paths: &AppPaths) -> Result<()> {
         }
     }
 
-    // 2. SSH_AUTH_SOCK and Bitwarden agent socket detection
+    // 2. SSH_AUTH_SOCK, Bitwarden agent socket detection, and WSL guidance
+    let mut ssh_agent_available = false;
     match std::env::var("SSH_AUTH_SOCK") {
         Ok(sock) if !sock.trim().is_empty() => {
             let exists = Path::new(&sock).exists();
             if exists {
                 println!("[OK]   SSH_AUTH_SOCK is set and exists: {}", sock);
+                ssh_agent_available = true;
             } else {
                 println!(
                     "[WARN] SSH_AUTH_SOCK is set but socket does not exist: {}",
@@ -126,6 +129,31 @@ pub fn run(paths: &AppPaths) -> Result<()> {
                 compact_tilde(sock)
             );
         }
+    }
+
+    if is_wsl() && detected_sockets.is_empty() {
+        println!(
+            "[INFO] WSL environment detected without a native Linux Bitwarden SSH agent socket."
+        );
+        println!("       Recommended secure options (in order of preference):");
+        println!(
+            "         1. Bridge to Windows Bitwarden SSH Agent (e.g. via `npiperelay` + `socat` or `ssh.exe`)."
+        );
+        if ssh_agent_available {
+            println!("         2. Load keys in-memory into your active ssh-agent (no disk write):");
+            println!("              pubkeyimporter agent-load --key <slug> --unlock");
+        } else {
+            println!(
+                "         2. Start a local ssh-agent and load keys in-memory (no disk write):"
+            );
+            println!(
+                "              eval \"$(ssh-agent -s)\" && pubkeyimporter agent-load --key <slug> --unlock"
+            );
+        }
+        println!(
+            "         3. Last resort — export to RAM-backed tmpfs with strict 0600 permissions:"
+        );
+        println!("              pubkeyimporter export-private --key <slug> --unlock");
     }
 
     // 3. Keys directory & permissions
@@ -184,7 +212,53 @@ pub fn run(paths: &AppPaths) -> Result<()> {
         }
     }
 
-    // 5. ~/.ssh/config Include check
+    // 5. Audit any exported private keys (tmpfs & persistent)
+    let mut audit_dirs: Vec<(&str, PathBuf, bool)> = Vec::new();
+    if let Some(rt_dir) = paths.runtime_private_dir() {
+        audit_dirs.push(("ephemeral tmpfs", rt_dir, false));
+    }
+    audit_dirs.push(("persistent disk", paths.persistent_private_dir(), true));
+
+    let mut total_exported_private = 0usize;
+    for (kind_label, dir, is_persistent) in audit_dirs {
+        let priv_files = scan_private_key_files(&dir);
+        if priv_files.is_empty() {
+            continue;
+        }
+        total_exported_private += priv_files.len();
+        println!(
+            "[INFO] Exported private keys in {} ({}): {}",
+            compact_tilde(&dir),
+            kind_label,
+            priv_files.len()
+        );
+
+        for pf in priv_files {
+            if let Some(mode) = get_permissions_mode(&pf)
+                && mode & 0o077 != 0
+            {
+                println!(
+                    "[WARN] Private key {} has overly permissive mode {:04o} (must be 0600!)",
+                    compact_tilde(&pf),
+                    mode
+                );
+                warnings += 1;
+            }
+            if is_persistent && is_key_file_encrypted(&pf) == Some(false) {
+                println!(
+                    "[WARN] Persistent private key {} is UNENCRYPTED on disk. Protect it with `ssh-keygen -p -f {}`, switch to `agent-load`, or wipe it with `pubkeyimporter purge-private --all`.",
+                    compact_tilde(&pf),
+                    compact_tilde(&pf)
+                );
+                warnings += 1;
+            }
+        }
+    }
+    if total_exported_private == 0 {
+        println!("[OK]   No exported private keys on disk (public-key-only posture)");
+    }
+
+    // 6. ~/.ssh/config Include check
     match check_ssh_config_include(&paths.ssh_config, &paths.managed_config)? {
         IncludeState::PresentTopLevel => {
             println!(
@@ -211,7 +285,7 @@ pub fn run(paths: &AppPaths) -> Result<()> {
         }
     }
 
-    // 6. Managed SSH host bindings integrity
+    // 7. Managed SSH host bindings integrity
     match ManagedSshConfig::load(&paths.managed_config) {
         Ok(managed) => {
             let mut broken = Vec::new();

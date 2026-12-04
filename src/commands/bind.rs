@@ -6,6 +6,7 @@ use crate::ssh_config::{
 };
 use anyhow::{Context, Result, bail};
 use std::io::{self, IsTerminal, Write};
+use std::path::PathBuf;
 
 pub fn run(paths: &AppPaths, args: &BindArgs) -> Result<()> {
     let host = args.host.trim();
@@ -22,9 +23,15 @@ pub fn run(paths: &AppPaths, args: &BindArgs) -> Result<()> {
         None => select_key_interactively(paths, &manifest, account_filter)?,
     };
 
+    let identity_path = if args.private_key {
+        resolve_exported_private_key_path(paths, &resolved, args.persistent)?
+    } else {
+        resolved.path.clone()
+    };
+
     let extra_options = parse_extra_options(&args.extra_options)?;
 
-    let identity_file = compact_tilde(&resolved.path);
+    let identity_file = compact_tilde(&identity_path);
     let entry = HostEntry {
         host: host.to_string(),
         hostname: args
@@ -60,13 +67,19 @@ pub fn run(paths: &AppPaths, args: &BindArgs) -> Result<()> {
         UpsertOutcome::Updated => "Updated binding for",
     };
 
+    let key_kind = if args.private_key {
+        "private key"
+    } else {
+        "public key"
+    };
+
     match resolved.fingerprint {
         Some(ref fp) => println!(
-            "{verb} Host '{}' -> {} (key: {}, account: {}, {})",
+            "{verb} Host '{}' -> {} ({key_kind}: {}, account: {}, {})",
             entry.host, entry.identity_file, resolved.name, resolved.account, fp
         ),
         None => println!(
-            "{verb} Host '{}' -> {} (key: {}, account: {})",
+            "{verb} Host '{}' -> {} ({key_kind}: {}, account: {})",
             entry.host, entry.identity_file, resolved.name, resolved.account
         ),
     }
@@ -93,6 +106,52 @@ pub fn run(paths: &AppPaths, args: &BindArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub(crate) fn resolve_exported_private_key_path(
+    paths: &AppPaths,
+    resolved: &ResolvedKey,
+    persistent: bool,
+) -> Result<PathBuf> {
+    let rel = PathBuf::from(&resolved.qualified_slug);
+
+    if persistent {
+        let candidate = paths.persistent_private_dir().join(&rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+        bail!(
+            "Exported persistent private key not found at {}.\n\
+             Export it first with:\n  \
+             pubkeyimporter export-private --key {} --persistent --encrypt --unlock\n\
+             (Or prefer `pubkeyimporter agent-load --key {} --unlock` with the standard `.pub` binding.)",
+            candidate.display(),
+            resolved.qualified_slug,
+            resolved.qualified_slug
+        );
+    }
+
+    // Prefer ephemeral runtime tmpfs first, then fall back to persistent if present
+    if let Some(rt_dir) = paths.runtime_private_dir() {
+        let rt_candidate = rt_dir.join(&rel);
+        if rt_candidate.is_file() {
+            return Ok(rt_candidate);
+        }
+    }
+    let pers_candidate = paths.persistent_private_dir().join(&rel);
+    if pers_candidate.is_file() {
+        return Ok(pers_candidate);
+    }
+
+    bail!(
+        "No exported private key found for '{}'.\n\
+         Export it to RAM-backed tmpfs first:\n  \
+         pubkeyimporter export-private --key {} --unlock\n\
+         (Or prefer `pubkeyimporter agent-load --key {} --unlock` so you can keep binding `.pub` files without writing private keys.)",
+        resolved.qualified_slug,
+        resolved.qualified_slug,
+        resolved.qualified_slug
+    );
 }
 
 fn select_key_interactively(

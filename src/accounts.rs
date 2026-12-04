@@ -179,7 +179,7 @@ pub fn validate_account_name(raw: &str) -> Result<String> {
     let lower = trimmed.to_lowercase();
     if matches!(
         lower.as_str(),
-        "default" | "config" | "manifest" | "accounts" | "." | ".."
+        "default" | "config" | "manifest" | "accounts" | "private" | "." | ".."
     ) {
         bail!("Account name '{}' is reserved", trimmed);
     }
@@ -244,7 +244,12 @@ pub fn derive_account_name(user_email: Option<&str>, appdata_dir: &Path) -> Stri
     }
 
     let cleaned = out.trim_matches(|c| c == '-' || c == '.' || c == '_');
-    if cleaned.is_empty() || matches!(cleaned, "default" | "config" | "manifest" | "accounts") {
+    if cleaned.is_empty()
+        || matches!(
+            cleaned,
+            "default" | "config" | "manifest" | "accounts" | "private"
+        )
+    {
         "account".to_string()
     } else {
         cleaned.to_string()
@@ -265,6 +270,7 @@ mod tests {
         );
         assert!(validate_account_name("default").is_err());
         assert!(validate_account_name("config").is_err());
+        assert!(validate_account_name("private").is_err());
         assert!(validate_account_name("../evil").is_err());
         assert!(validate_account_name("bad/name").is_err());
     }

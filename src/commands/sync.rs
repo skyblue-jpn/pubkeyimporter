@@ -1,25 +1,15 @@
-use crate::accounts::{
-    AccountsStore, DEFAULT_ACCOUNT, conventional_session_env_for, derive_account_name,
-    non_empty_env, validate_account_name,
-};
-use crate::bitwarden::{BwClient, ExtractedSshKey, ListFilters, parse_bw_items_json};
+use crate::accounts::{DEFAULT_ACCOUNT, validate_account_name};
+use crate::bitwarden::{ExtractedSshKey, ListFilters, parse_bw_items_json};
 use crate::cli::SyncArgs;
-use crate::key_store::{SyncReport, sync_keys};
+use crate::commands::bw_target::{prepare_unlocked_client, resolve_bw_targets};
+use crate::key_store::{SyncReport, assign_slugs, sync_keys};
 use crate::paths::{AppPaths, compact_tilde, normalize_compare_path};
-use crate::ssh_config::ManagedSshConfig;
-use anyhow::{Context, Result, bail};
+use crate::ssh_config::{HostEntry, IncludeAction, ManagedSshConfig, ensure_ssh_config_include};
+use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
-
-struct SyncTarget {
-    account_name: String,
-    appdata_dir: Option<PathBuf>,
-    session: Option<String>,
-    session_env_hint: String,
-    derive_name_from_status: bool,
-}
 
 pub fn run(paths: &AppPaths, args: &SyncArgs) -> Result<()> {
     if let Some(ref input_path) = args.input {
@@ -51,13 +41,23 @@ pub fn run(paths: &AppPaths, args: &SyncArgs) -> Result<()> {
             args.dry_run,
         )?;
         print_account_report(paths, &account, keys.len(), &report, args.dry_run, false);
+        if args.auto_bind {
+            auto_bind_from_hints(paths, &account, &keys, args.dry_run)?;
+        }
         warn_broken_hosts(paths, &report);
         return Ok(());
     }
 
-    let targets = resolve_sync_targets(paths, args)?;
+    let targets = resolve_bw_targets(paths, args.all_accounts, args.session.as_deref())?;
     let multi = targets.len() > 1;
     let mut combined_removed_paths: HashSet<PathBuf> = HashSet::new();
+
+    let filters = ListFilters {
+        folder_id: args.folder_id.clone(),
+        collection_id: args.collection_id.clone(),
+        organization_id: args.organization_id.clone(),
+        search: args.search.clone(),
+    };
 
     for target in targets {
         if multi {
@@ -69,7 +69,9 @@ pub fn run(paths: &AppPaths, args: &SyncArgs) -> Result<()> {
             println!("=== Account: {} ({}) ===", target.account_name, dir_label);
         }
 
-        let (resolved_account, keys, warnings) = fetch_from_bw(paths, args, &target)?;
+        let (resolved_account, bw) =
+            prepare_unlocked_client(paths, &target, args.unlock, args.no_remote_sync)?;
+        let (keys, warnings) = bw.list_ssh_keys(&filters)?;
         for warn in &warnings {
             eprintln!("warning: {warn}");
         }
@@ -100,6 +102,10 @@ pub fn run(paths: &AppPaths, args: &SyncArgs) -> Result<()> {
             args.dry_run,
             multi,
         );
+
+        if args.auto_bind {
+            auto_bind_from_hints(paths, &resolved_account, &keys, args.dry_run)?;
+        }
     }
 
     if !combined_removed_paths.is_empty() {
@@ -109,254 +115,92 @@ pub fn run(paths: &AppPaths, args: &SyncArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_sync_targets(paths: &AppPaths, args: &SyncArgs) -> Result<Vec<SyncTarget>> {
-    let store = AccountsStore::load(&paths.accounts_path())?;
-
-    if args.all_accounts {
-        if store.accounts.is_empty() {
-            bail!(
-                "No Bitwarden accounts are registered in {}.\n\
-                 Register accounts first with:\n  \
-                 pubkeyimporter account add personal --appdata-dir \"~/.config/Bitwarden CLI Personal\"",
-                paths.accounts_path().display()
-            );
-        }
-        if args.session.is_some() && store.accounts.len() > 1 {
-            bail!(
-                "`--session` cannot be used when syncing multiple accounts. Use `--unlock` or per-account session env vars (e.g. `BW_SESSION_<NAME>`)."
-            );
-        }
-        let allow_generic = store.accounts.len() == 1;
-        return Ok(store
-            .accounts
-            .iter()
-            .map(|acc| {
-                let session = args
-                    .session
-                    .clone()
-                    .or_else(|| acc.resolve_session_from_env(allow_generic));
-                let hint = acc
-                    .session_env
-                    .clone()
-                    .unwrap_or_else(|| acc.conventional_session_env());
-                SyncTarget {
-                    account_name: acc.name.clone(),
-                    appdata_dir: Some(acc.resolved_appdata_dir()),
-                    session,
-                    session_env_hint: hint,
-                    derive_name_from_status: false,
-                }
-            })
-            .collect());
-    }
-
-    if let Some(ref raw_account) = paths.account {
-        if raw_account.eq_ignore_ascii_case(DEFAULT_ACCOUNT) {
-            return Ok(vec![SyncTarget {
-                account_name: DEFAULT_ACCOUNT.to_string(),
-                appdata_dir: paths.bw_appdata_dir.clone(),
-                session: args.session.clone().or_else(|| non_empty_env("BW_SESSION")),
-                session_env_hint: "BW_SESSION".to_string(),
-                derive_name_from_status: false,
-            }]);
-        }
-
-        let acc_name = validate_account_name(raw_account)?;
-        if let Some(ref dir) = paths.bw_appdata_dir {
-            let conv_env = conventional_session_env_for(&acc_name);
-            let session = args
-                .session
-                .clone()
-                .or_else(|| non_empty_env(&conv_env))
-                .or_else(|| non_empty_env("BW_SESSION"));
-            return Ok(vec![SyncTarget {
-                account_name: acc_name,
-                appdata_dir: Some(dir.clone()),
-                session,
-                session_env_hint: conv_env,
-                derive_name_from_status: false,
-            }]);
-        }
-
-        let Some(profile) = store.find(&acc_name) else {
-            bail!(
-                "Account '{}' is not registered.\n\
-                 Register it with:\n  \
-                 pubkeyimporter account add {} --appdata-dir \"<path-to-bw-appdata-dir>\"\n\
-                 or pass `--bw-appdata-dir <path>` directly.",
-                acc_name,
-                acc_name
-            );
-        };
-
-        let session = args
-            .session
-            .clone()
-            .or_else(|| profile.resolve_session_from_env(true));
-        let hint = profile
-            .session_env
-            .clone()
-            .unwrap_or_else(|| profile.conventional_session_env());
-        return Ok(vec![SyncTarget {
-            account_name: profile.name.clone(),
-            appdata_dir: Some(profile.resolved_appdata_dir()),
-            session,
-            session_env_hint: hint,
-            derive_name_from_status: false,
-        }]);
-    }
-
-    if let Some(ref dir) = paths.bw_appdata_dir {
-        if let Some(profile) = store.find_by_appdata_dir(dir) {
-            let session = args
-                .session
-                .clone()
-                .or_else(|| profile.resolve_session_from_env(true));
-            let hint = profile
-                .session_env
-                .clone()
-                .unwrap_or_else(|| profile.conventional_session_env());
-            return Ok(vec![SyncTarget {
-                account_name: profile.name.clone(),
-                appdata_dir: Some(profile.resolved_appdata_dir()),
-                session,
-                session_env_hint: hint,
-                derive_name_from_status: false,
-            }]);
-        }
-
-        return Ok(vec![SyncTarget {
-            account_name: derive_account_name(None, dir),
-            appdata_dir: Some(dir.clone()),
-            session: args.session.clone().or_else(|| non_empty_env("BW_SESSION")),
-            session_env_hint: "BW_SESSION".to_string(),
-            derive_name_from_status: true,
-        }]);
-    }
-
-    if !store.accounts.is_empty() {
-        if args.session.is_some() && store.accounts.len() > 1 {
-            bail!(
-                "`--session` cannot be used when syncing multiple registered accounts. Pass `--account <name>` or use `--unlock` / `BW_SESSION_<NAME>`."
-            );
-        }
-        let allow_generic = store.accounts.len() == 1;
-        return Ok(store
-            .accounts
-            .iter()
-            .map(|acc| {
-                let session = args
-                    .session
-                    .clone()
-                    .or_else(|| acc.resolve_session_from_env(allow_generic));
-                let hint = acc
-                    .session_env
-                    .clone()
-                    .unwrap_or_else(|| acc.conventional_session_env());
-                SyncTarget {
-                    account_name: acc.name.clone(),
-                    appdata_dir: Some(acc.resolved_appdata_dir()),
-                    session,
-                    session_env_hint: hint,
-                    derive_name_from_status: false,
-                }
-            })
-            .collect());
-    }
-
-    Ok(vec![SyncTarget {
-        account_name: DEFAULT_ACCOUNT.to_string(),
-        appdata_dir: None,
-        session: args.session.clone().or_else(|| non_empty_env("BW_SESSION")),
-        session_env_hint: "BW_SESSION".to_string(),
-        derive_name_from_status: false,
-    }])
-}
-
-fn fetch_from_bw(
+fn auto_bind_from_hints(
     paths: &AppPaths,
-    args: &SyncArgs,
-    target: &SyncTarget,
-) -> Result<(String, Vec<ExtractedSshKey>, Vec<String>)> {
-    let mut bw = BwClient::new(
-        &paths.bw_bin,
-        target.appdata_dir.clone(),
-        target.session.clone(),
-    );
-    let status = bw.status()?;
+    account: &str,
+    keys: &[ExtractedSshKey],
+    dry_run: bool,
+) -> Result<()> {
+    let assigned = assign_slugs(keys, account);
+    let hinted: Vec<_> = assigned
+        .into_iter()
+        .filter_map(|(item, _slug, filename)| item.ssh_hints.as_ref().map(|h| (item, filename, h)))
+        .collect();
 
-    let resolved_account = if target.derive_name_from_status {
-        if let Some(ref dir) = target.appdata_dir {
-            derive_account_name(status.user_email.as_deref(), dir)
-        } else {
-            target.account_name.clone()
-        }
-    } else {
-        target.account_name.clone()
-    };
+    if hinted.is_empty() {
+        return Ok(());
+    }
 
-    let appdata_env_prefix = target
-        .appdata_dir
-        .as_deref()
-        .map(|d| format!("BITWARDENCLI_APPDATA_DIR=\"{}\" ", d.display()))
-        .unwrap_or_default();
+    let prefix = if dry_run { "[dry-run] " } else { "" };
+    let mut managed = ManagedSshConfig::load(&paths.managed_config)?;
+    let mut added = 0usize;
+    let mut updated = 0usize;
+    let mut unchanged = 0usize;
 
-    match status.status.as_str() {
-        "unlocked" => {}
-        "locked" => {
-            if args.unlock {
-                let label = match status.user_email.as_deref() {
-                    Some(email) => format!("account '{}' ({})", resolved_account, email),
-                    None => format!("account '{}'", resolved_account),
-                };
-                eprintln!(
-                    "Bitwarden vault for {label} is locked. Launching `{} unlock --raw`...",
-                    paths.bw_bin
-                );
-                let session = bw.unlock_interactive()?;
-                bw.set_session(session);
+    for (item, filename, hints) in hinted {
+        let identity_file = compact_tilde(&paths.keys_dir.join(&filename));
+        for raw_host in hints.host.split(',') {
+            let host = raw_host.trim();
+            if host.is_empty() {
+                continue;
+            }
+            let entry = HostEntry {
+                host: host.to_string(),
+                hostname: hints.hostname.clone(),
+                user: hints.user.clone(),
+                port: hints.port,
+                identity_file: identity_file.clone(),
+                identities_only: true,
+                identity_agent: hints.identity_agent.clone(),
+                extra_options: Vec::new(),
+            };
+
+            if let Some(slot) = managed.entries.iter_mut().find(|e| e.host == host) {
+                if *slot == entry {
+                    unchanged += 1;
+                } else {
+                    println!(
+                        "{prefix}~ auto-bind {} -> {} ({})",
+                        entry.host, entry.identity_file, item.name
+                    );
+                    *slot = entry;
+                    updated += 1;
+                }
             } else {
-                bail!(
-                    "Bitwarden vault for account '{}' is locked.\n\
-                     Unlock it first with:\n  \
-                     export {}=\"$({}{} unlock --raw)\"\n\
-                     or re-run with `--unlock`.",
-                    resolved_account,
-                    target.session_env_hint,
-                    appdata_env_prefix,
-                    paths.bw_bin
+                println!(
+                    "{prefix}+ auto-bind {} -> {} ({})",
+                    entry.host, entry.identity_file, item.name
+                );
+                managed.entries.push(entry);
+                added += 1;
+            }
+        }
+    }
+
+    if !dry_run && (added > 0 || updated > 0) {
+        managed.save(&paths.managed_config)?;
+        match ensure_ssh_config_include(&paths.ssh_config, &paths.managed_config)? {
+            IncludeAction::AlreadyPresent => {}
+            IncludeAction::Added => {
+                println!(
+                    "Added `Include {}` to top of {}",
+                    compact_tilde(&paths.managed_config),
+                    paths.ssh_config.display()
+                );
+            }
+            IncludeAction::AddedDespiteConditional => {
+                println!(
+                    "Added `Include {}` to top of {} (warning: a conditional Include also exists later in that file)",
+                    compact_tilde(&paths.managed_config),
+                    paths.ssh_config.display()
                 );
             }
         }
-        "unauthenticated" => {
-            bail!(
-                "Bitwarden CLI for account '{}' is not logged in.\nRun `{}{} login` first.",
-                resolved_account,
-                appdata_env_prefix,
-                paths.bw_bin
-            );
-        }
-        other => {
-            bail!(
-                "Unexpected Bitwarden CLI status for account '{}': '{other}'",
-                resolved_account
-            );
-        }
     }
 
-    if !args.no_remote_sync {
-        bw.sync_vault()?;
-    }
+    println!("{prefix}Auto-bind complete: {added} added, {updated} updated, {unchanged} unchanged");
 
-    let filters = ListFilters {
-        folder_id: args.folder_id.clone(),
-        collection_id: args.collection_id.clone(),
-        organization_id: args.organization_id.clone(),
-        search: args.search.clone(),
-    };
-
-    let (keys, warnings) = bw.list_ssh_keys(&filters)?;
-    Ok((resolved_account, keys, warnings))
+    Ok(())
 }
 
 fn print_account_report(

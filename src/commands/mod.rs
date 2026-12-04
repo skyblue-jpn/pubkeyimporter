@@ -1,8 +1,16 @@
 pub mod account;
+pub mod agent_load;
+pub mod apply;
 pub mod bind;
+pub mod bw_target;
+pub mod check_host;
+pub mod completions;
 pub mod doctor;
+pub mod export_private;
 pub mod hosts;
 pub mod init;
 pub mod list;
+pub mod pubkey;
+pub mod purge_private;
 pub mod sync;
 pub mod unbind;
